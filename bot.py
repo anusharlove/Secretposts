@@ -5,13 +5,13 @@ import telebot
 from telebot import types
 import config, storage as db
 
-if not config.BOT_TOKEN or config.BOT_TOKEN == 'PASTE_BOTFATHER_TOKEN_HERE':
-    raise RuntimeError('Set BOT_TOKEN in config.py first.')
+if not config.BOT_TOKEN:
+    raise RuntimeError('BOT_TOKEN .env file me set karo. .env.example check karo.')
 bot=telebot.TeleBot(config.BOT_TOKEN, threaded=True)
 TZ=ZoneInfo(config.TIMEZONE)
 logging.basicConfig(level=logging.INFO,format='%(asctime)s %(levelname)s %(message)s',handlers=[logging.FileHandler(config.LOG_PATH,encoding='utf-8'),logging.StreamHandler()])
 log=logging.getLogger('auto-poster')
-sessions={}; lock=threading.RLock(); publish_lock=threading.Lock()
+sessions={}; recovery_waiting=set(); lock=threading.RLock(); publish_lock=threading.Lock()
 
 def is_admin(uid): return int(uid) in db.admins()
 def deny(m):
@@ -30,7 +30,9 @@ def notify(text):
     for uid in db.admins():
         try: bot.send_message(uid,text,parse_mode='HTML',reply_markup=menu())
         except Exception: log.exception('Admin notification failed')
-def schedule(minutes=None): db.put('next_at',(datetime.now(TZ)+timedelta(minutes=minutes or int(db.get('interval','30')))).isoformat())
+def schedule(minutes=None):
+    interval = int(minutes if minutes is not None else db.get('interval', '30'))
+    db.put('next_at',(datetime.now(TZ)+timedelta(minutes=interval)).isoformat())
 def get_url(m):
     cap=m.caption or ''
     for e in (m.caption_entities or []):
@@ -72,12 +74,14 @@ def callback(c):
         except Exception as e: bot.send_message(c.message.chat.id,f'❌ Backup failed: {e}')
     elif c.data=='restore':
         bot.answer_callback_query(c.id)
-        try: p=db.restore_latest(); bot.send_message(c.message.chat.id,f'✅ Recovered from <code>{p.name}</code>.',parse_mode='HTML')
-        except Exception as e: bot.send_message(c.message.chat.id,f'❌ Recovery failed: {e}')
+        recovery_waiting.add(c.from_user.id)
+        bot.send_message(c.message.chat.id,'♻️ Apni previously created backup JSON file yahan upload karo. Recovery sirf valid Auto Poster backup JSON se hogi. Current data replace ho jayega.')
+    elif c.data=='custom_interval':
+        bot.answer_callback_query(c.id)
+        msg=bot.send_message(c.message.chat.id,'Custom posting interval minutes me bhejo (1–1440). Example: 1, 2, 3.')
+        bot.register_next_step_handler(msg,custom_interval)
     elif c.data.startswith('interval'):
-        if c.data=='custom_interval':
-            bot.answer_callback_query(c.id); msg=bot.send_message(c.message.chat.id,'Send custom interval in minutes (1–1440).'); bot.register_next_step_handler(msg,custom_interval); return
-        mins=int(c.data.replace('interval','')); db.put('interval',mins); schedule(mins); bot.answer_callback_query(c.id,'Interval updated'); bot.send_message(c.message.chat.id,f'✅ Interval set to {mins} minutes. New countdown started.',reply_markup=menu())
+        mins=int(c.data.replace('interval','')); db.put('interval',mins); schedule(mins); bot.answer_callback_query(c.id,'Interval updated'); bot.send_message(c.message.chat.id,f'✅ Interval {mins} minutes set ho gaya. New countdown started.',reply_markup=menu())
     elif c.data=='admins':
         bot.answer_callback_query(c.id); ids=sorted(db.admins()); k=types.InlineKeyboardMarkup(); k.add(types.InlineKeyboardButton('➕ Add Admin',callback_data='addadmin'))
         for x in ids: k.add(types.InlineKeyboardButton(f'➖ Remove {x}',callback_data=f'remove:{x}'))
@@ -96,14 +100,54 @@ def remove_admin_cb(c):
 
 def custom_interval(m):
     if deny(m): return
-    try: n=int(m.text.strip()); assert 1<=n<=1440
-    except Exception: bot.reply_to(m,'Enter a whole number from 1 to 1440.'); return
-    db.put('interval',n); schedule(n); bot.reply_to(m,f'✅ Interval set to {n} minutes. New countdown started.',reply_markup=menu())
+    try:
+        n=int((m.text or '').strip())
+        if not 1 <= n <= 1440: raise ValueError
+    except (TypeError, ValueError):
+        msg=bot.reply_to(m,'⚠️ Valid whole number bhejo: 1 se 1440 minutes. Try again.')
+        bot.register_next_step_handler(msg,custom_interval)
+        return
+    db.put('interval',n); schedule(n)
+    bot.reply_to(m,f'✅ Custom interval {n} minute(s) set ho gaya. New countdown started.',reply_markup=menu())
 def add_admin_step(m):
     if deny(m): return
     try: uid=int(m.text.strip()); assert uid>0
     except Exception: bot.reply_to(m,'Send a valid positive numeric Telegram ID.'); return
     db.add_admin(uid); bot.reply_to(m,f'✅ Admin <code>{uid}</code> added.',parse_mode='HTML',reply_markup=menu())
+
+@bot.message_handler(content_types=['document'])
+def recover_document(m):
+    uid=m.from_user.id
+    if not is_admin(uid) or uid not in recovery_waiting:
+        return
+    recovery_waiting.discard(uid)
+    doc=m.document
+    if not (doc.file_name or '').lower().endswith('.json'):
+        bot.reply_to(m,'❌ JSON backup file upload karo. Recovery cancel kar di gayi.',reply_markup=menu())
+        return
+    if doc.file_size and doc.file_size > 20 * 1024 * 1024:
+        bot.reply_to(m,'❌ Backup file 20 MB se chhoti honi chahiye.',reply_markup=menu())
+        return
+    temp_path=None
+    try:
+        import json, tempfile, os
+        info=bot.get_file(doc.file_id)
+        raw=bot.download_file(info.file_path)
+        with tempfile.NamedTemporaryFile(mode='wb',suffix='.json',delete=False) as tmp:
+            tmp.write(raw); temp_path=tmp.name
+        with open(temp_path,'r',encoding='utf-8') as f: json.load(f)
+        total=db.restore_from_file(temp_path)
+        db.put('next_at','')
+        if db.get('paused')!='1' and db.counts()['pending']:
+            schedule()
+        bot.reply_to(m,f'✅ Recovery successful! Backup se {total} queue item(s) restore hue. Posting schedule refresh kar diya gaya hai.',reply_markup=menu())
+    except Exception as e:
+        log.exception('Uploaded backup recovery failed')
+        bot.reply_to(m,f'❌ Recovery failed: {str(e)[:300]}',reply_markup=menu())
+    finally:
+        if temp_path:
+            try: os.unlink(temp_path)
+            except OSError: pass
 
 @bot.message_handler(content_types=['photo'])
 def photo(m):
@@ -155,7 +199,7 @@ def channel_step(m):
 @bot.message_handler(func=lambda m:m.text=='💾 Backup & Recovery')
 def backup_menu(m):
     if deny(m): return
-    k=types.InlineKeyboardMarkup(); k.add(types.InlineKeyboardButton('💾 Create Backup',callback_data='backup')); k.add(types.InlineKeyboardButton('♻️ Recover Latest Backup',callback_data='restore'))
+    k=types.InlineKeyboardMarkup(); k.add(types.InlineKeyboardButton('💾 Create Backup',callback_data='backup')); k.add(types.InlineKeyboardButton('♻️ Recover from Backup File',callback_data='restore'))
     bot.send_message(m.chat.id,'💾 <b>Backup & Recovery</b>\nChoose an action:',parse_mode='HTML',reply_markup=k)
 
 @bot.message_handler(func=lambda m:m.text=='⚙️ Settings')
