@@ -143,17 +143,30 @@ def backup():
         return path
 
 
-def restore_latest():
+def restore_from_file(path):
+    """Validate and atomically restore a user-uploaded JSON backup."""
     with _LOCK:
-        candidates = sorted(BACKUP_DIR.glob("auto_poster_backup_*.json"), reverse=True)
-        if not candidates:
-            raise FileNotFoundError("No JSON backup found in backups folder.")
-        path = candidates[0]
         with open(path, "r", encoding="utf-8") as f:
             restored = json.load(f)
-        if not isinstance(restored, dict) or not isinstance(restored.get("items"), list) or not isinstance(restored.get("settings"), dict):
-            raise ValueError("Backup JSON structure is invalid; recovery cancelled.")
-        # Preserve current config bootstrap admins even if backup is older.
-        restored["admins"] = sorted({int(x) for x in restored.get("admins", [])} | {int(x) for x in config.ADMIN_IDS})
+        if not isinstance(restored, dict):
+            raise ValueError("Backup must contain a JSON object.")
+        if not isinstance(restored.get("items"), list) or not isinstance(restored.get("settings"), dict):
+            raise ValueError("Invalid backup structure: items/settings are missing.")
+        for item in restored["items"]:
+            if not isinstance(item, dict) or not {"id", "file_id", "url", "status"}.issubset(item):
+                raise ValueError("Backup contains an invalid queue item; recovery cancelled.")
+            if item.get("status") not in ("pending", "published"):
+                raise ValueError("Backup contains an unsupported item status.")
+        restored.setdefault("version", 1)
+        restored.setdefault("next_item_id", max([int(x.get("id", 0)) for x in restored["items"]] + [0]) + 1)
+        restored.setdefault("admins", [])
+        restored["admins"] = sorted({int(x) for x in restored["admins"]} | {int(x) for x in config.ADMIN_IDS})
+        settings = restored["settings"]
+        for key, value in DEFAULT_STATE["settings"].items():
+            settings.setdefault(key, value)
+        # Validate numeric interval before replacing live state.
+        interval = int(settings.get("interval", config.DEFAULT_POST_INTERVAL_MINUTES))
+        if not 1 <= interval <= 1440:
+            raise ValueError("Backup contains an invalid posting interval.")
         _atomic_json_write(STATE_FILE, restored)
-        return path
+        return len(restored["items"])
