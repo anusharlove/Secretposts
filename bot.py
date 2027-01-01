@@ -554,16 +554,8 @@ def callback(call):
         uid
     )
 
-    # Always acknowledge the Telegram callback immediately. Telegram clients
-    # stop showing the loading spinner only after this acknowledgement.
-    try:
-        bot.answer_callback_query(call.id, text="Processing…")
-    except Exception:
-        log.exception("Callback acknowledgement failed")
-
-    # Keep the admin check INSIDE the protected block. Previously, an error
-    # while reading the JSON state escaped the callback handler completely,
-    # leaving the inline button looking as if it did nothing.
+    # Acknowledge each callback exactly once. Telegram callback queries
+    # cannot be answered twice; a second answer can produce QUERY_ID_INVALID.
     try:
         if not is_admin(uid):
             bot.answer_callback_query(
@@ -572,6 +564,14 @@ def callback(call):
                 show_alert=True
             )
             return
+
+        bot.answer_callback_query(call.id, text="Processing…")
+
+    except Exception:
+        log.exception("Callback acknowledgement/admin check failed")
+        return
+
+    try:
 
         # BULK CANCEL
 
@@ -1741,61 +1741,39 @@ if __name__ == "__main__":
             "Add at least one Telegram numeric ID to config.py."
         )
 
-    # Check bot connection
-    try:
-        bot_info = bot.get_me()
-        log.info(
-            "Connected to Telegram as @%s",
-            bot_info.username
-        )
-
-        # Remove webhook before starting long polling
-        webhook_info = bot.get_webhook_info()
-
-        if webhook_info.url:
-            log.warning(
-                "Active webhook detected. Removing it..."
-            )
-
-            bot.remove_webhook()
-
-            log.info(
-                "Webhook removed successfully."
-            )
-
-    except Exception:
-        log.exception(
-            "Telegram connection or webhook setup failed."
-        )
-        raise
-
-    # Start scheduler
-    threading.Thread(
-        target=scheduler,
-        daemon=True
-    ).start()
-
-    # Start automatic backup worker
-    threading.Thread(
-        target=backup_worker,
-        daemon=True
-    ).start()
-
+    # Verify the token and identify this exact running bot before workers start.
+    me = bot.get_me()
     log.info(
-        "Auto Poster Started Successfully"
+        "Connected to Telegram as @%s (bot_id=%s)",
+        me.username,
+        me.id
     )
 
-    # Start Telegram polling
-    try:
-        bot.infinity_polling(
-            skip_pending=False,
-            timeout=30,
-            long_polling_timeout=30,
-            logger_level=logging.INFO
-        )
+    # This bot uses long polling. Remove any old webhook so Telegram can
+    # deliver callback_query updates to this polling process.
+    bot.delete_webhook(drop_pending_updates=False)
+    log.info("Webhook cleared; starting long polling.")
 
-    except Exception:
-        log.exception(
-            "Telegram polling stopped unexpectedly."
-        )
-        raise
+    threading.Thread(
+        target=scheduler,
+        daemon=True,
+        name="posting-scheduler"
+    ).start()
+
+    threading.Thread(
+        target=backup_worker,
+        daemon=True,
+        name="daily-backup-worker"
+    ).start()
+
+    log.info("Auto Poster started; waiting for messages and button callbacks.")
+
+    # Explicitly request callback_query updates. Do not discard queued updates
+    # on startup; this also makes startup testing less confusing.
+    bot.infinity_polling(
+        skip_pending=False,
+        timeout=30,
+        long_polling_timeout=30,
+        allowed_updates=["message", "callback_query"],
+        logger_level=logging.INFO
+    )
