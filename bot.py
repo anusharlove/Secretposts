@@ -554,21 +554,24 @@ def callback(call):
         uid
     )
 
+    # Always acknowledge the Telegram callback immediately. Telegram clients
+    # stop showing the loading spinner only after this acknowledgement.
     try:
-        bot.answer_callback_query(call.id)
-
+        bot.answer_callback_query(call.id, text="Processing…")
     except Exception:
         log.exception("Callback acknowledgement failed")
 
-    if not is_admin(uid):
-
-        bot.send_message(
-            chat_id,
-            "⛔ Admin access required."
-        )
-        return
-
+    # Keep the admin check INSIDE the protected block. Previously, an error
+    # while reading the JSON state escaped the callback handler completely,
+    # leaving the inline button looking as if it did nothing.
     try:
+        if not is_admin(uid):
+            bot.answer_callback_query(
+                call.id,
+                text="Admin access required.",
+                show_alert=True
+            )
+            return
 
         # BULK CANCEL
 
@@ -686,9 +689,9 @@ def callback(call):
 
             return
 
-        # SETTINGS HOME
+        # SETTINGS HOME (including older keyboard aliases)
 
-        if data == "settings_home":
+        if data in ("settings_home", "settings", "back_settings"):
 
             bot.send_message(
                 chat_id,
@@ -699,9 +702,9 @@ def callback(call):
 
             return
 
-        # INTERVAL MENU
+        # INTERVAL MENU (including older keyboard aliases)
 
-        if data == "interval_menu":
+        if data in ("interval_menu", "interval", "interwork"):
 
             bot.send_message(
                 chat_id,
@@ -871,9 +874,12 @@ def callback(call):
 
             return
 
+        log.warning("Unmapped inline callback: %r from user %s", data, uid)
         bot.send_message(
             chat_id,
-            f"⚠️ Unknown button: {data}"
+            "⚠️ This button belongs to an older or unsupported menu. "
+            "Please open /start and try again.",
+            reply_markup=menu()
         )
 
     except Exception as error:
