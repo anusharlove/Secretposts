@@ -242,6 +242,19 @@ def callback(c):
             )
             return
 
+        if data == "settings_home":
+            bot.send_message(chat_id, "⚙️ <b>Settings</b>\nChoose a setting:", parse_mode="HTML", reply_markup=settings_keyboard())
+            return
+
+        if data == "interval_menu":
+            bot.send_message(
+                chat_id,
+                f"⏱ <b>Posting Interval</b>\nCurrent: <b>{db.get('interval', '30')} minutes</b>\n\nPreset choose karo ya Custom par click karke minutes type karo.",
+                parse_mode="HTML",
+                reply_markup=interval_keyboard()
+            )
+            return
+
         if data == "custom_interval":
             msg = bot.send_message(
                 chat_id,
@@ -273,6 +286,7 @@ def callback(c):
             ids = sorted(db.admins())
             keyboard = types.InlineKeyboardMarkup()
             keyboard.add(types.InlineKeyboardButton("➕ Add Admin", callback_data="addadmin"))
+            keyboard.add(types.InlineKeyboardButton("⬅️ Back to Settings", callback_data="settings_home"))
             for admin_id in ids:
                 keyboard.add(types.InlineKeyboardButton(
                     f"➖ Remove {admin_id}", callback_data=f"remove:{admin_id}"
@@ -297,17 +311,6 @@ def callback(c):
                 return
             db.remove_admin(admin_id)
             bot.send_message(chat_id, f"✅ Admin {admin_id} remove ho gaya.", reply_markup=menu())
-            return
-
-        if data == "info":
-            counts = db.counts()
-            bot.send_message(
-                chat_id,
-                f"🤖 <b>Bot Information</b>\nVersion: 2.2\nAdmins: {len(db.admins())}\n"
-                f"Pending: {counts['pending']}\nPublished: {counts['published']}",
-                parse_mode="HTML",
-                reply_markup=menu()
-            )
             return
 
         bot.send_message(chat_id, f"⚠️ Unknown button action: <code>{data}</code>", parse_mode="HTML")
@@ -348,9 +351,27 @@ def add_admin_step(m):
     if (m.text or '').strip().lower() in ('/cancel', 'cancel'):
         bot.reply_to(m, '❎ Add Admin cancelled.', reply_markup=menu())
         return
-    try: uid=int(m.text.strip()); assert uid>0
-    except Exception: bot.reply_to(m,'Send a valid positive numeric Telegram ID.'); return
-    db.add_admin(uid); bot.reply_to(m,f'✅ Admin <code>{uid}</code> added.',parse_mode='HTML',reply_markup=menu())
+    try:
+        uid = int((m.text or '').strip())
+        if uid <= 0:
+            raise ValueError
+    except (TypeError, ValueError):
+        msg = bot.reply_to(m, '⚠️ Valid positive numeric Telegram user ID bhejo. Cancel ke liye /cancel.')
+        bot.register_next_step_handler(msg, add_admin_step)
+        return
+    db.add_admin(uid)
+    bot.reply_to(m, f'✅ Admin <code>{uid}</code> added.', parse_mode='HTML', reply_markup=menu())
+
+@bot.message_handler(commands=['cancel'])
+def cancel_command(m):
+    uid = m.from_user.id
+    if not is_admin(uid):
+        return
+    recovery_waiting.discard(uid)
+    if cancel_batch(uid):
+        return
+    bot.reply_to(m, '❎ Current action cancel kar diya gaya.', reply_markup=menu())
+
 
 @bot.message_handler(content_types=['document'])
 def recover_document(m):
@@ -486,16 +507,41 @@ def backup_menu(m):
     k=types.InlineKeyboardMarkup(); k.add(types.InlineKeyboardButton('💾 Create Backup',callback_data='backup')); k.add(types.InlineKeyboardButton('♻️ Recover from Backup File',callback_data='restore'))
     bot.send_message(m.chat.id,'💾 <b>Backup & Recovery</b>\nChoose an action:',parse_mode='HTML',reply_markup=k)
 
+def settings_keyboard():
+    keyboard = types.InlineKeyboardMarkup(row_width=2)
+    keyboard.row(
+        types.InlineKeyboardButton('👥 Admin Add', callback_data='admins'),
+        types.InlineKeyboardButton('⏱ Interval', callback_data='interval_menu')
+    )
+    return keyboard
+
+
+def interval_keyboard():
+    keyboard = types.InlineKeyboardMarkup(row_width=3)
+    keyboard.row(
+        types.InlineKeyboardButton('30 min', callback_data='interval30'),
+        types.InlineKeyboardButton('50 min', callback_data='interval50'),
+        types.InlineKeyboardButton('60 min', callback_data='interval60')
+    )
+    keyboard.add(types.InlineKeyboardButton('✍️ Custom (type minutes)', callback_data='custom_interval'))
+    keyboard.add(types.InlineKeyboardButton('⬅️ Back to Settings', callback_data='settings_home'))
+    return keyboard
+
+
 @bot.message_handler(func=lambda m:m.text=='⚙️ Settings')
 def settings(m):
     if deny(m): return
-    k=types.InlineKeyboardMarkup(); k.add(types.InlineKeyboardButton('👥 Manage Admins',callback_data='admins')); k.add(types.InlineKeyboardButton('⏱ Posting Interval',callback_data='interval30')); k.add(types.InlineKeyboardButton('30 min',callback_data='interval30'),types.InlineKeyboardButton('50 min',callback_data='interval50'),types.InlineKeyboardButton('1 hour',callback_data='interval60')); k.add(types.InlineKeyboardButton('Custom Interval',callback_data='custom_interval')); k.add(types.InlineKeyboardButton('ℹ️ Bot Information',callback_data='info'))
-    bot.send_message(m.chat.id,'⚙️ <b>Settings</b>\nManage admins, posting interval and bot information.',parse_mode='HTML',reply_markup=k)
+    bot.send_message(
+        m.chat.id,
+        f'⚙️ <b>Settings</b>\n\nCurrent interval: <b>{db.get("interval", "30")} minutes</b>\nChoose a setting:',
+        parse_mode='HTML',
+        reply_markup=settings_keyboard()
+    )
 
 @bot.message_handler(func=lambda m:m.text=='ℹ️ Help')
 def help_msg(m):
     if deny(m): return
-    bot.send_message(m.chat.id,'📘 <b>How to use</b>\n1. Press Bulk Upload.\n2. Forward each photo with its URL in the same caption.\n3. After the last file, wait 5 seconds for Upload More / Done / Cancel buttons.\n4. Posts publish with a Watch Video button.\n5. Change interval in Settings.',parse_mode='HTML',reply_markup=menu())
+    bot.send_message(m.chat.id,'📘 <b>How to use</b>\n1. Press Bulk Upload.\n2. Forward each photo with its URL in the same caption.\n3. After the last file, wait 5 seconds for Upload More / Done / Cancel buttons.\n4. Posts publish with a Watch Video button.\n5. Settings mein Admin Add ya Interval choose karo. Custom interval ke liye minutes type karo.',parse_mode='HTML',reply_markup=menu())
 
 def scheduler():
     while True:
