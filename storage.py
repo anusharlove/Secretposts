@@ -170,3 +170,26 @@ def restore_from_file(path):
             raise ValueError("Backup contains an invalid posting interval.")
         _atomic_json_write(STATE_FILE, restored)
         return len(restored["items"])
+
+
+def remove_pending_items(item_ids):
+    """Atomically remove only pending items from a cancelled upload session."""
+    wanted = {int(item_id) for item_id in item_ids}
+    if not wanted:
+        return 0
+
+    def op(state):
+        before = len(state["items"])
+        state["items"] = [
+            item for item in state["items"]
+            if not (
+                int(item.get("id", -1)) in wanted
+                and item.get("status") == "pending"
+            )
+        ]
+        removed = before - len(state["items"])
+        if not any(item.get("status") == "pending" for item in state["items"]):
+            state["settings"]["next_at"] = ""
+        return removed
+
+    return _mutate(op)
