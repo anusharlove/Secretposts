@@ -1737,25 +1737,65 @@ if __name__ == "__main__":
     db.init()
 
     if not db.admins():
-
         raise RuntimeError(
             "Add at least one Telegram numeric ID to config.py."
         )
 
+    # Check bot connection
+    try:
+        bot_info = bot.get_me()
+        log.info(
+            "Connected to Telegram as @%s",
+            bot_info.username
+        )
+
+        # Remove webhook before starting long polling
+        webhook_info = bot.get_webhook_info()
+
+        if webhook_info.url:
+            log.warning(
+                "Active webhook detected. Removing it..."
+            )
+
+            bot.remove_webhook()
+
+            log.info(
+                "Webhook removed successfully."
+            )
+
+    except Exception:
+        log.exception(
+            "Telegram connection or webhook setup failed."
+        )
+        raise
+
+    # Start scheduler
     threading.Thread(
         target=scheduler,
         daemon=True
     ).start()
 
+    # Start automatic backup worker
     threading.Thread(
         target=backup_worker,
         daemon=True
     ).start()
 
-    log.info("Auto Poster Started Successfully")
-
-    bot.infinity_polling(
-        skip_pending=True,
-        timeout=30,
-        long_polling_timeout=30
+    log.info(
+        "Auto Poster Started Successfully"
     )
+
+    # Start Telegram polling
+    try:
+        bot.infinity_polling(
+            skip_pending=False,
+            timeout=30,
+            long_polling_timeout=30,
+            logger_level=logging.INFO
+        )
+
+    except Exception:
+        log.exception(
+            "Telegram polling stopped unexpectedly."
+        )
+        raise
