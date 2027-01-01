@@ -109,7 +109,7 @@ def finish(uid):
     with lock:
         session = sessions.pop(uid, None)
     if not session:
-        return
+        return False
     timer = session.get('timer')
     if timer:
         timer.cancel()
@@ -126,16 +126,18 @@ def finish(uid):
         parse_mode='HTML',
         reply_markup=k
     )
+    return True
 
 def cancel_batch(uid):
     with lock:
         session = sessions.pop(uid, None)
     if not session:
-        return
+        return False
     timer = session.get('timer')
     if timer:
         timer.cancel()
-    removed = db.remove_pending_items(session.get('item_ids', []))
+    with publish_lock:
+        removed = db.remove_pending_items(session.get('item_ids', []))
     bot.send_message(
         session['chat'],
         f'❌ <b>Bulk Upload Cancelled</b>\n\n'
@@ -144,6 +146,7 @@ def cancel_batch(uid):
         parse_mode='HTML',
         reply_markup=menu()
     )
+    return True
 
 @bot.message_handler(commands=['start'])
 def start(m):
@@ -154,74 +157,179 @@ def start(m):
 def bulk(m):
     if not deny(m): start_batch(m.chat.id,m.from_user.id)
 
-@bot.callback_query_handler(func=lambda c:c.data in ('finish','newbatch','batch_more','batch_done','batch_cancel','backup','restore','interval30','interval50','interval60','custom_interval','admins','addadmin','info'))
+@bot.callback_query_handler(func=lambda c: True)
 def callback(c):
-    if not is_admin(c.from_user.id): bot.answer_callback_query(c.id,'Unauthorized',show_alert=True); return
-    if c.data in ('finish', 'batch_done'):
-        bot.answer_callback_query(c.id)
-        try: bot.edit_message_reply_markup(c.message.chat.id, c.message.message_id, reply_markup=None)
-        except Exception: pass
-        finish(c.from_user.id)
-    elif c.data == 'batch_cancel':
-        bot.answer_callback_query(c.id, 'Cancelling upload...')
-        try: bot.edit_message_reply_markup(c.message.chat.id, c.message.message_id, reply_markup=None)
-        except Exception: pass
-        cancel_batch(c.from_user.id)
-    elif c.data == 'batch_more':
-        bot.answer_callback_query(c.id, 'Upload more files now')
-        try: bot.edit_message_reply_markup(c.message.chat.id, c.message.message_id, reply_markup=None)
-        except Exception: pass
-        with lock:
-            session = sessions.get(c.from_user.id)
-            if session:
-                session['phase'] = 'receiving'
-                session['current_count'] = 0
-        bot.send_message(c.message.chat.id, '➕ Upload More mode ON. Send the next files; buttons will appear after the last file.', reply_markup=_batch_keyboard(final=False))
-    elif c.data=='newbatch': bot.answer_callback_query(c.id); start_batch(c.message.chat.id,c.from_user.id)
-    elif c.data=='backup':
-        bot.answer_callback_query(c.id)
-        try:
-            p=db.backup()
-            with open(p,'rb') as f: bot.send_document(c.message.chat.id,f,caption='✅ Backup created successfully.')
-        except Exception as e: bot.send_message(c.message.chat.id,f'❌ Backup failed: {e}')
-    elif c.data=='restore':
-        bot.answer_callback_query(c.id)
-        recovery_waiting.add(c.from_user.id)
-        bot.send_message(c.message.chat.id,'♻️ Apni previously created backup JSON file yahan upload karo. Recovery sirf valid Auto Poster backup JSON se hogi. Current data replace ho jayega.')
-    elif c.data=='custom_interval':
-        bot.answer_callback_query(c.id)
-        msg=bot.send_message(c.message.chat.id,'Custom posting interval minutes me bhejo (1–1440). Example: 1, 2, 3.')
-        bot.register_next_step_handler(msg,custom_interval)
-    elif c.data.startswith('interval'):
-        mins = int(c.data.replace('interval', ''))
-        if not 1 <= mins <= 1440:
-            bot.answer_callback_query(c.id, 'Invalid interval', show_alert=True)
-            return
-        db.put('interval', mins)
-        if db.get('paused') != '1' and db.counts()['pending']:
-            schedule(mins)
-        else:
-            db.put('next_at', '')
-        bot.answer_callback_query(c.id, 'Interval updated')
-        bot.send_message(c.message.chat.id, f'✅ Interval {mins} minutes set ho gaya.', reply_markup=menu())
-    elif c.data=='admins':
-        bot.answer_callback_query(c.id); ids=sorted(db.admins()); k=types.InlineKeyboardMarkup(); k.add(types.InlineKeyboardButton('➕ Add Admin',callback_data='addadmin'))
-        for x in ids: k.add(types.InlineKeyboardButton(f'➖ Remove {x}',callback_data=f'remove:{x}'))
-        bot.send_message(c.message.chat.id,'👥 <b>Admin IDs</b>\n'+'\n'.join(f'<code>{x}</code>' for x in ids),parse_mode='HTML',reply_markup=k)
-    elif c.data=='addadmin':
-        bot.answer_callback_query(c.id); msg=bot.send_message(c.message.chat.id,'Send the new admin numeric Telegram user ID.'); bot.register_next_step_handler(msg,add_admin_step)
-    elif c.data=='info':
-        bot.answer_callback_query(c.id); x=db.counts(); bot.send_message(c.message.chat.id,f'Bot version: 2.1\nAdmins: {len(db.admins())}\nPending: {x["pending"]}\nPublished: {x["published"]}')
+    """Single catch-all callback router: every inline button gets an answer."""
+    data = c.data or ""
+    chat_id = c.message.chat.id if c.message else c.from_user.id
 
-@bot.callback_query_handler(func=lambda c:c.data.startswith('remove:'))
-def remove_admin_cb(c):
-    if not is_admin(c.from_user.id): bot.answer_callback_query(c.id,'Unauthorized',show_alert=True); return
-    uid=int(c.data.split(':')[1])
-    if uid==c.from_user.id: bot.answer_callback_query(c.id,'You cannot remove yourself.',show_alert=True); return
-    db.remove_admin(uid); bot.answer_callback_query(c.id,'Admin removed'); bot.send_message(c.message.chat.id,f'✅ Admin {uid} removed.',reply_markup=menu())
+    # Answer immediately so Telegram never leaves the button spinner running.
+    try:
+        bot.answer_callback_query(c.id)
+    except Exception:
+        log.exception("Could not acknowledge callback query")
+
+    try:
+        if not is_admin(c.from_user.id):
+            bot.send_message(chat_id, "⛔ Unauthorized: admin access required.")
+            return
+
+        if data in ("finish", "batch_done"):
+            try:
+                bot.edit_message_reply_markup(chat_id, c.message.message_id, reply_markup=None)
+            except Exception:
+                pass
+            if not finish(c.from_user.id):
+                bot.send_message(chat_id, "ℹ️ Koi active bulk upload session nahi hai.", reply_markup=menu())
+            return
+
+        if data == "batch_cancel":
+            try:
+                bot.edit_message_reply_markup(chat_id, c.message.message_id, reply_markup=None)
+            except Exception:
+                pass
+            if not cancel_batch(c.from_user.id):
+                bot.send_message(chat_id, "ℹ️ Cancel karne ke liye koi active bulk upload nahi hai.", reply_markup=menu())
+            return
+
+        if data == "batch_more":
+            with lock:
+                session = sessions.get(c.from_user.id)
+                if session:
+                    session["phase"] = "receiving"
+                    session["current_count"] = 0
+                    old_timer = session.get("timer")
+                    session["timer"] = None
+                else:
+                    old_timer = None
+            if old_timer:
+                old_timer.cancel()
+            if not session:
+                bot.send_message(chat_id, "⚠️ Bulk session expire ho gaya. Naya Bulk Upload start karo.", reply_markup=menu())
+                return
+            try:
+                bot.edit_message_reply_markup(chat_id, c.message.message_id, reply_markup=None)
+            except Exception:
+                pass
+            bot.send_message(
+                chat_id,
+                "➕ <b>Upload More mode ON</b>\nNext batch ki files bhejo. Last file ke baad summary aayegi.",
+                parse_mode="HTML",
+                reply_markup=_batch_keyboard(final=False)
+            )
+            return
+
+        if data == "newbatch":
+            start_batch(chat_id, c.from_user.id)
+            return
+
+        if data == "backup":
+            try:
+                path = db.backup()
+                with open(path, "rb") as backup_file:
+                    bot.send_document(chat_id, backup_file, caption="✅ Manual backup created successfully.")
+            except Exception as exc:
+                log.exception("Manual backup failed")
+                bot.send_message(chat_id, f"❌ Manual backup failed: {str(exc)[:300]}", reply_markup=menu())
+            return
+
+        if data == "restore":
+            recovery_waiting.add(c.from_user.id)
+            bot.send_message(
+                chat_id,
+                "♻️ <b>Recovery mode ON</b>\nAb apni Auto Poster backup .json file document ke roop mein upload karo.\nCurrent state backup se replace hogi.",
+                parse_mode="HTML"
+            )
+            return
+
+        if data == "custom_interval":
+            msg = bot.send_message(
+                chat_id,
+                "⏱ Custom interval minutes mein bhejo (1–1440). Example: 1, 2, 3.\nCancel karne ke liye /cancel bhejo."
+            )
+            bot.register_next_step_handler(msg, custom_interval)
+            return
+
+        interval_match = re.fullmatch(r"interval(\d+)", data)
+        if interval_match:
+            minutes = int(interval_match.group(1))
+            if not 1 <= minutes <= 1440:
+                bot.send_message(chat_id, "❌ Interval 1 se 1440 minutes ke beech hona chahiye.", reply_markup=menu())
+                return
+            db.put("interval", minutes)
+            if db.get("paused") != "1" and db.counts()["pending"]:
+                schedule(minutes)
+            else:
+                db.put("next_at", "")
+            bot.send_message(
+                chat_id,
+                f"✅ Posting interval <b>{minutes} minute(s)</b> set ho gaya.",
+                parse_mode="HTML",
+                reply_markup=menu()
+            )
+            return
+
+        if data == "admins":
+            ids = sorted(db.admins())
+            keyboard = types.InlineKeyboardMarkup()
+            keyboard.add(types.InlineKeyboardButton("➕ Add Admin", callback_data="addadmin"))
+            for admin_id in ids:
+                keyboard.add(types.InlineKeyboardButton(
+                    f"➖ Remove {admin_id}", callback_data=f"remove:{admin_id}"
+                ))
+            bot.send_message(
+                chat_id,
+                "👥 <b>Admin IDs</b>\n" + "\n".join(f"<code>{x}</code>" for x in ids),
+                parse_mode="HTML",
+                reply_markup=keyboard
+            )
+            return
+
+        if data == "addadmin":
+            msg = bot.send_message(chat_id, "New admin ka numeric Telegram user ID bhejo. Cancel ke liye /cancel.")
+            bot.register_next_step_handler(msg, add_admin_step)
+            return
+
+        if data.startswith("remove:"):
+            admin_id = int(data.split(":", 1)[1])
+            if admin_id == c.from_user.id:
+                bot.send_message(chat_id, "❌ Apna khud ka admin access remove nahi kar sakte.")
+                return
+            db.remove_admin(admin_id)
+            bot.send_message(chat_id, f"✅ Admin {admin_id} remove ho gaya.", reply_markup=menu())
+            return
+
+        if data == "info":
+            counts = db.counts()
+            bot.send_message(
+                chat_id,
+                f"🤖 <b>Bot Information</b>\nVersion: 2.2\nAdmins: {len(db.admins())}\n"
+                f"Pending: {counts['pending']}\nPublished: {counts['published']}",
+                parse_mode="HTML",
+                reply_markup=menu()
+            )
+            return
+
+        bot.send_message(chat_id, f"⚠️ Unknown button action: <code>{data}</code>", parse_mode="HTML")
+
+    except Exception as exc:
+        log.exception("Callback action failed: %s", data)
+        try:
+            bot.send_message(
+                chat_id,
+                f"❌ Button action failed. Please check bot.log.\n<code>{str(exc)[:300]}</code>",
+                parse_mode="HTML",
+                reply_markup=menu()
+            )
+        except Exception:
+            log.exception("Could not send callback error message")
+
 
 def custom_interval(m):
     if deny(m): return
+    if (m.text or '').strip().lower() in ('/cancel', 'cancel'):
+        bot.reply_to(m, '❎ Custom interval cancelled.', reply_markup=menu())
+        return
     try:
         n=int((m.text or '').strip())
         if not 1 <= n <= 1440: raise ValueError
@@ -229,10 +337,17 @@ def custom_interval(m):
         msg=bot.reply_to(m,'⚠️ Valid whole number bhejo: 1 se 1440 minutes. Try again.')
         bot.register_next_step_handler(msg,custom_interval)
         return
-    db.put('interval',n); schedule(n)
-    bot.reply_to(m,f'✅ Custom interval {n} minute(s) set ho gaya. New countdown started.',reply_markup=menu())
+    db.put('interval', n)
+    if db.get('paused') != '1' and db.counts()['pending']:
+        schedule(n)
+    else:
+        db.put('next_at', '')
+    bot.reply_to(m, f'✅ Custom interval {n} minute(s) set ho gaya.', reply_markup=menu())
 def add_admin_step(m):
     if deny(m): return
+    if (m.text or '').strip().lower() in ('/cancel', 'cancel'):
+        bot.reply_to(m, '❎ Add Admin cancelled.', reply_markup=menu())
+        return
     try: uid=int(m.text.strip()); assert uid>0
     except Exception: bot.reply_to(m,'Send a valid positive numeric Telegram ID.'); return
     db.add_admin(uid); bot.reply_to(m,f'✅ Admin <code>{uid}</code> added.',parse_mode='HTML',reply_markup=menu())
