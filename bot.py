@@ -6,12 +6,13 @@ from telebot import types
 import config, storage as db
 
 if not config.BOT_TOKEN:
-    raise RuntimeError('BOT_TOKEN .env file me set karo. .env.example check karo.')
+    raise RuntimeError('BOT_TOKEN hosting Environment Variables me set karo.')
 bot=telebot.TeleBot(config.BOT_TOKEN, threaded=True)
 TZ=ZoneInfo(config.TIMEZONE)
 logging.basicConfig(level=logging.INFO,format='%(asctime)s %(levelname)s %(message)s',handlers=[logging.FileHandler(config.LOG_PATH,encoding='utf-8'),logging.StreamHandler()])
 log=logging.getLogger('auto-poster')
 sessions={}; recovery_waiting=set(); lock=threading.RLock(); publish_lock=threading.Lock()
+BATCH_IDLE_SECONDS = 8
 
 def is_admin(uid): return int(uid) in db.admins()
 def deny(m):
@@ -40,17 +41,109 @@ def get_url(m):
         if e.type=='url': return cap[e.offset:e.offset+e.length]
     x=re.search(r'https?://[^\s<>()]+',cap,re.I)
     return x.group(0).rstrip('.,!?)\']}') if x else None
+def _batch_keyboard(final=False):
+    k = types.InlineKeyboardMarkup()
+    if final:
+        k.row(
+            types.InlineKeyboardButton('➕ Upload More', callback_data='batch_more'),
+            types.InlineKeyboardButton('✅ Done', callback_data='batch_done')
+        )
+        k.add(types.InlineKeyboardButton('❌ Cancel Upload', callback_data='batch_cancel'))
+    else:
+        k.add(types.InlineKeyboardButton('❌ Cancel Upload', callback_data='batch_cancel'))
+    return k
+
+def _offer_batch_actions(uid):
+    with lock:
+        session = sessions.get(uid)
+        if not session or session.get('phase') != 'receiving':
+            return
+        session['phase'] = 'choice'
+        session['timer'] = None
+        chat = session['chat']
+        added = session['added']
+        failed = session['failed']
+    bot.send_message(
+        chat,
+        f'📦 <b>Upload batch ready</b>\n\n'
+        f'Saved: <b>{added}</b>\nSkipped: <b>{failed}</b>\n\n'
+        'Is batch ke saare files upload ho gaye? Ab next action choose karo:',
+        parse_mode='HTML',
+        reply_markup=_batch_keyboard(final=True)
+    )
+
+def _reset_batch_idle_timer(uid):
+    with lock:
+        session = sessions.get(uid)
+        if not session or session.get('phase') != 'receiving':
+            return
+        old_timer = session.get('timer')
+        if old_timer:
+            old_timer.cancel()
+        timer = threading.Timer(BATCH_IDLE_SECONDS, _offer_batch_actions, args=(uid,))
+        timer.daemon = True
+        session['timer'] = timer
+        timer.start()
+
 def start_batch(chat,uid):
     with lock:
-        if uid in sessions: bot.send_message(chat,'⚠️ A batch is already active. Finish it first.'); return
-        sessions[uid]={'chat':chat,'added':0,'failed':0}
-    k=types.InlineKeyboardMarkup(); k.add(types.InlineKeyboardButton('✅ Finish Upload',callback_data='finish'))
-    bot.send_message(chat,f'📤 <b>Bulk Upload Mode ON</b>\n\nForward photos with their URL in the same photo caption.\nMaximum: <b>{config.MAX_ITEMS_PER_BATCH} items per batch</b>.\nThe URL will be moved to a <b>Watch Video</b> button.\n\nPress Finish Upload when done. The batch also closes automatically at 100 items.',parse_mode='HTML',reply_markup=k)
+        if uid in sessions:
+            bot.send_message(chat,'⚠️ A batch is already active. Use its buttons first.')
+            return
+        sessions[uid] = {
+            'chat': chat, 'added': 0, 'failed': 0,
+            'item_ids': [], 'current_count': 0, 'phase': 'receiving', 'timer': None
+        }
+    bot.send_message(
+        chat,
+        f'📤 <b>Bulk Upload Mode ON</b>\n\n'
+        'Ab apni photos unke URL ke saath upload/forward karo. Har file alag message mein bhej sakte ho. '
+        f'Maximum: <b>{config.MAX_ITEMS_PER_BATCH} items</b>.\n\n'
+        f'Last file ke {BATCH_IDLE_SECONDS} seconds baad batch summary aur Upload More / Done / Cancel buttons aayenge. '
+        'Upload ke beech Cancel button se current bulk session cancel kar sakte ho.',
+        parse_mode='HTML',
+        reply_markup=_batch_keyboard(final=False)
+    )
+
 def finish(uid):
-    with lock: s=sessions.pop(uid,None)
-    if not s: return
-    c=db.counts(); k=types.InlineKeyboardMarkup(); k.add(types.InlineKeyboardButton('📤 Start New Bulk Upload',callback_data='newbatch'))
-    bot.send_message(s['chat'],f'✅ <b>Bulk Upload Completed</b>\n\nAdded: <b>{s["added"]}</b>\nSkipped: <b>{s["failed"]}</b>\nPending Queue: <b>{c["pending"]}</b>\n\nUpload mode is OFF. Start another batch below when needed.',parse_mode='HTML',reply_markup=k)
+    with lock:
+        session = sessions.pop(uid, None)
+    if not session:
+        return
+    timer = session.get('timer')
+    if timer:
+        timer.cancel()
+    counts = db.counts()
+    k = types.InlineKeyboardMarkup()
+    k.add(types.InlineKeyboardButton('📤 Start New Bulk Upload', callback_data='newbatch'))
+    bot.send_message(
+        session['chat'],
+        f'✅ <b>Bulk Upload Completed</b>\n\n'
+        f'Added: <b>{session["added"]}</b>\n'
+        f'Skipped: <b>{session["failed"]}</b>\n'
+        f'Pending Queue: <b>{counts["pending"]}</b>\n\n'
+        'Upload session is now closed.',
+        parse_mode='HTML',
+        reply_markup=k
+    )
+
+def cancel_batch(uid):
+    with lock:
+        session = sessions.pop(uid, None)
+    if not session:
+        return
+    timer = session.get('timer')
+    if timer:
+        timer.cancel()
+    removed = db.remove_pending_items(session.get('item_ids', []))
+    bot.send_message(
+        session['chat'],
+        f'❌ <b>Bulk Upload Cancelled</b>\n\n'
+        f'Removed from pending queue: <b>{removed}</b>\n'
+        'Already published items cannot be recalled.',
+        parse_mode='HTML',
+        reply_markup=menu()
+    )
 
 @bot.message_handler(commands=['start'])
 def start(m):
@@ -61,10 +154,29 @@ def start(m):
 def bulk(m):
     if not deny(m): start_batch(m.chat.id,m.from_user.id)
 
-@bot.callback_query_handler(func=lambda c:c.data in ('finish','newbatch','backup','restore','interval15','interval30','interval60','custom_interval','admins','addadmin','info'))
+@bot.callback_query_handler(func=lambda c:c.data in ('finish','newbatch','batch_more','batch_done','batch_cancel','backup','restore','interval30','interval50','interval60','custom_interval','admins','addadmin','info'))
 def callback(c):
     if not is_admin(c.from_user.id): bot.answer_callback_query(c.id,'Unauthorized',show_alert=True); return
-    if c.data=='finish': bot.answer_callback_query(c.id); finish(c.from_user.id)
+    if c.data in ('finish', 'batch_done'):
+        bot.answer_callback_query(c.id)
+        try: bot.edit_message_reply_markup(c.message.chat.id, c.message.message_id, reply_markup=None)
+        except Exception: pass
+        finish(c.from_user.id)
+    elif c.data == 'batch_cancel':
+        bot.answer_callback_query(c.id, 'Cancelling upload...')
+        try: bot.edit_message_reply_markup(c.message.chat.id, c.message.message_id, reply_markup=None)
+        except Exception: pass
+        cancel_batch(c.from_user.id)
+    elif c.data == 'batch_more':
+        bot.answer_callback_query(c.id, 'Upload more files now')
+        try: bot.edit_message_reply_markup(c.message.chat.id, c.message.message_id, reply_markup=None)
+        except Exception: pass
+        with lock:
+            session = sessions.get(c.from_user.id)
+            if session:
+                session['phase'] = 'receiving'
+                session['current_count'] = 0
+        bot.send_message(c.message.chat.id, '➕ Upload More mode ON. Send the next files; buttons will appear after the last file.', reply_markup=_batch_keyboard(final=False))
     elif c.data=='newbatch': bot.answer_callback_query(c.id); start_batch(c.message.chat.id,c.from_user.id)
     elif c.data=='backup':
         bot.answer_callback_query(c.id)
@@ -81,7 +193,17 @@ def callback(c):
         msg=bot.send_message(c.message.chat.id,'Custom posting interval minutes me bhejo (1–1440). Example: 1, 2, 3.')
         bot.register_next_step_handler(msg,custom_interval)
     elif c.data.startswith('interval'):
-        mins=int(c.data.replace('interval','')); db.put('interval',mins); schedule(mins); bot.answer_callback_query(c.id,'Interval updated'); bot.send_message(c.message.chat.id,f'✅ Interval {mins} minutes set ho gaya. New countdown started.',reply_markup=menu())
+        mins = int(c.data.replace('interval', ''))
+        if not 1 <= mins <= 1440:
+            bot.answer_callback_query(c.id, 'Invalid interval', show_alert=True)
+            return
+        db.put('interval', mins)
+        if db.get('paused') != '1' and db.counts()['pending']:
+            schedule(mins)
+        else:
+            db.put('next_at', '')
+        bot.answer_callback_query(c.id, 'Interval updated')
+        bot.send_message(c.message.chat.id, f'✅ Interval {mins} minutes set ho gaya.', reply_markup=menu())
     elif c.data=='admins':
         bot.answer_callback_query(c.id); ids=sorted(db.admins()); k=types.InlineKeyboardMarkup(); k.add(types.InlineKeyboardButton('➕ Add Admin',callback_data='addadmin'))
         for x in ids: k.add(types.InlineKeyboardButton(f'➖ Remove {x}',callback_data=f'remove:{x}'))
@@ -136,10 +258,11 @@ def recover_document(m):
         with tempfile.NamedTemporaryFile(mode='wb',suffix='.json',delete=False) as tmp:
             tmp.write(raw); temp_path=tmp.name
         with open(temp_path,'r',encoding='utf-8') as f: json.load(f)
-        total=db.restore_from_file(temp_path)
-        db.put('next_at','')
-        if db.get('paused')!='1' and db.counts()['pending']:
-            schedule()
+        with publish_lock:
+            total=db.restore_from_file(temp_path)
+            db.put('next_at','')
+            if db.get('paused')!='1' and db.counts()['pending']:
+                schedule()
         bot.reply_to(m,f'✅ Recovery successful! Backup se {total} queue item(s) restore hue. Posting schedule refresh kar diya gaya hai.',reply_markup=menu())
     except Exception as e:
         log.exception('Uploaded backup recovery failed')
@@ -151,18 +274,64 @@ def recover_document(m):
 
 @bot.message_handler(content_types=['photo'])
 def photo(m):
-    uid=m.from_user.id
-    if not is_admin(uid): return
-    with lock: s=sessions.get(uid)
-    if not s: bot.reply_to(m,'Bulk Upload is OFF. Press 📤 Bulk Upload first.',reply_markup=menu()); return
-    if s['added']+s['failed']>=config.MAX_ITEMS_PER_BATCH: finish(uid); return
-    url=get_url(m)
+    uid = m.from_user.id
+    if not is_admin(uid):
+        return
+    with lock:
+        session = sessions.get(uid)
+        if not session:
+            bot.reply_to(m, 'Bulk Upload is OFF. Press 📤 Bulk Upload first.', reply_markup=menu())
+            return
+        if session.get('phase') != 'receiving':
+            bot.reply_to(m, 'Batch summary aa chuki hai. Upload More, Done ya Cancel button choose karo.')
+            return
+        if session.get('current_count', 0) >= config.MAX_ITEMS_PER_BATCH:
+            # Show the final batch controls at the configured maximum.
+            session['phase'] = 'receiving'
+            at_limit = True
+        else:
+            at_limit = False
+    if at_limit:
+        _offer_batch_actions(uid)
+        return
+
+    url = get_url(m)
     if not url:
-        s['failed']+=1; bot.reply_to(m,'⚠️ URL not found in this photo caption. Item skipped.')
+        with lock:
+            session = sessions.get(uid)
+            if session:
+                session['failed'] += 1
+                session['current_count'] = session.get('current_count', 0) + 1
+        bot.reply_to(m, '⚠️ URL not found in this photo caption. Item skipped.')
     else:
-        try: db.add(m.photo[-1].file_id,url,(m.caption or '').replace(url,'').strip()[:1024]); s['added']+=1
-        except Exception: log.exception('Queue save failed'); s['failed']+=1
-    if s['added']+s['failed']>=config.MAX_ITEMS_PER_BATCH: finish(uid)
+        try:
+            item_id = db.add(
+                m.photo[-1].file_id,
+                url,
+                (m.caption or '').replace(url, '').strip()[:1024]
+            )
+            with lock:
+                session = sessions.get(uid)
+                if session:
+                    session['added'] += 1
+                    session['current_count'] = session.get('current_count', 0) + 1
+                    session['item_ids'].append(item_id)
+        except Exception:
+            log.exception('Queue save failed')
+            with lock:
+                session = sessions.get(uid)
+                if session:
+                    session['failed'] += 1
+                    session['current_count'] = session.get('current_count', 0) + 1
+            bot.reply_to(m, '❌ File save nahi hui. Please retry.')
+
+    with lock:
+        session = sessions.get(uid)
+        reached_limit = bool(session and session.get('current_count', 0) >= config.MAX_ITEMS_PER_BATCH)
+    if reached_limit:
+        _offer_batch_actions(uid)
+    else:
+        _reset_batch_idle_timer(uid)
 
 @bot.message_handler(func=lambda m:m.text=='📊 Posting Status')
 def status(m):
@@ -205,13 +374,13 @@ def backup_menu(m):
 @bot.message_handler(func=lambda m:m.text=='⚙️ Settings')
 def settings(m):
     if deny(m): return
-    k=types.InlineKeyboardMarkup(); k.add(types.InlineKeyboardButton('👥 Manage Admins',callback_data='admins')); k.add(types.InlineKeyboardButton('⏱ Posting Interval',callback_data='interval30')); k.add(types.InlineKeyboardButton('15 min',callback_data='interval15'),types.InlineKeyboardButton('30 min',callback_data='interval30'),types.InlineKeyboardButton('60 min',callback_data='interval60')); k.add(types.InlineKeyboardButton('Custom Interval',callback_data='custom_interval')); k.add(types.InlineKeyboardButton('ℹ️ Bot Information',callback_data='info'))
+    k=types.InlineKeyboardMarkup(); k.add(types.InlineKeyboardButton('👥 Manage Admins',callback_data='admins')); k.add(types.InlineKeyboardButton('⏱ Posting Interval',callback_data='interval30')); k.add(types.InlineKeyboardButton('30 min',callback_data='interval30'),types.InlineKeyboardButton('50 min',callback_data='interval50'),types.InlineKeyboardButton('1 hour',callback_data='interval60')); k.add(types.InlineKeyboardButton('Custom Interval',callback_data='custom_interval')); k.add(types.InlineKeyboardButton('ℹ️ Bot Information',callback_data='info'))
     bot.send_message(m.chat.id,'⚙️ <b>Settings</b>\nManage admins, posting interval and bot information.',parse_mode='HTML',reply_markup=k)
 
 @bot.message_handler(func=lambda m:m.text=='ℹ️ Help')
 def help_msg(m):
     if deny(m): return
-    bot.send_message(m.chat.id,'📘 <b>How to use</b>\n1. Press Bulk Upload.\n2. Forward each photo with its URL in the same caption.\n3. Press Finish Upload, or batch auto-closes at 100 items.\n4. Posts publish with a Watch Video button.\n5. Change interval in Settings.',parse_mode='HTML',reply_markup=menu())
+    bot.send_message(m.chat.id,'📘 <b>How to use</b>\n1. Press Bulk Upload.\n2. Forward each photo with its URL in the same caption.\n3. After the last file, wait 5 seconds for Upload More / Done / Cancel buttons.\n4. Posts publish with a Watch Video button.\n5. Change interval in Settings.',parse_mode='HTML',reply_markup=menu())
 
 def scheduler():
     while True:
